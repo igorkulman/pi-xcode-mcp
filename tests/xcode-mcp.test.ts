@@ -6,6 +6,7 @@ import test from "node:test";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import xcodeMcpExtension, {
+  mcpTimeoutSeconds,
   parseXcodeWorkspaces,
   resultIndicatesBuildFailure,
   resultIndicatesTestFailure,
@@ -39,7 +40,8 @@ test("registers Xcode through Pi's native MCP client", () => {
     command: "xcrun",
     args: ["mcpbridge"],
     exposure: "codemode",
-    timeout: 120,
+    // Long enough for a cold build or a full test run; Xcode MCP sends no progress notifications.
+    timeout: 1800,
   });
   assert.deepEqual(Array.from(tools.keys()).sort(), [
     "xcode_build",
@@ -47,6 +49,13 @@ test("registers Xcode through Pi's native MCP client", () => {
     "xcode_render_preview",
     "xcode_test",
   ]);
+});
+
+test("the MCP timeout can be overridden by a positive integer environment variable only", () => {
+  assert.equal(mcpTimeoutSeconds({ PI_XCODE_MCP_TIMEOUT_SECONDS: "3600" }), 3600);
+  for (const invalid of [undefined, "", "0", "-5", "abc", "1.5"]) {
+    assert.equal(mcpTimeoutSeconds({ PI_XCODE_MCP_TIMEOUT_SECONDS: invalid }), 1800);
+  }
 });
 
 test("reports the minimum Pi version when native MCP is unavailable", () => {
@@ -176,6 +185,7 @@ test("build wrapper fetches native diagnostics after a logical build failure", a
 
   assert.deepEqual(calls.map((call) => call.name), [
     "mcp__xcode__XcodeListWorkspaces",
+    "mcp__xcode__GetBuildLog", // checks that no other build is running
     "mcp__xcode__BuildProject",
     "mcp__xcode__GetBuildLog",
     "mcp__xcode__XcodeListNavigatorIssues",

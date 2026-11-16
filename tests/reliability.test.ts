@@ -5,9 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension, {
-  discoverXcodeWorkspace, parseXcodeWorkspaces, resultIndicatesBuildFailure,
-  resultIndicatesTestFailure, selectXcodeWorkspace, verifyXcodeTestBundle,
+  discoverXcodeWorkspace, parseTestSummaryFailures, parseXcodeWorkspaces, resultIndicatesBuildFailure,
+  resultIndicatesTestFailure, selectXcodeWorkspace, timing, verifyXcodeTestBundle,
 } from "../extensions/xcode-mcp/index.js";
+
+const noWait = { waitMs: 0, pollMs: 1 };
 
 function harness(exec: any = async () => { throw new Error("Unexpected shell execution"); }) {
   const tools = new Map<string, any>();
@@ -233,10 +235,75 @@ test("does not guess between multiple backing bundles or accept an unfinished ex
   await mkdir(exported, { recursive: true });
   const rootData = join(root, "DerivedData");
   const reader = async () => summary(Date.now());
-  await assert.rejects(verifyXcodeTestBundle(exported, Date.now(), "App", reader, rootData), /no unique finalized/);
+  await assert.rejects(verifyXcodeTestBundle(exported, Date.now(), "App", reader, rootData, noWait), /no unique finalized/);
   await bundle(rootData, "First/Logs/Test/Run.xcresult");
   await bundle(rootData, "Second/Logs/Test/Run.xcresult");
-  await assert.rejects(verifyXcodeTestBundle(exported, Date.now(), "App", reader, rootData), /no unique finalized/);
+  // Ambiguity cannot resolve by waiting, so it must fail without using the wait budget.
+  const started = Date.now();
+  await assert.rejects(verifyXcodeTestBundle(exported, Date.now(), "App", reader, rootData, { waitMs: 10_000, pollMs: 1 }), /no unique finalized/);
+  assert.ok(Date.now() - started < 1_000);
+});
+
+test("waits for Xcode to finalize a result bundle reported before Info.plist exists", async (t) => {
+  // Xcode 27 reports the run, then writes Info.plist a few seconds later.
+  const root = await temporary(t);
+  const exported = join(root, "exports/Run.xcresult");
+  await mkdir(exported, { recursive: true });
+  const startedAt = Date.now();
+  setTimeout(() => { void writeFile(join(exported, "Info.plist"), "fixture"); }, 50);
+  const verified = await verifyXcodeTestBundle(exported, startedAt, "App", async () => summary(startedAt),
+    join(root, "DerivedData"), { waitMs: 5_000, pollMs: 10 });
+  assert.equal(verified.path, exported);
+});
+
+test("retries a summary read that fails while the bundle is still being written", async (t) => {
+  const root = await temporary(t);
+  const path = await bundle(root);
+  const startedAt = Date.now();
+  let reads = 0;
+  const verified = await verifyXcodeTestBundle(path, startedAt, "App", async () => {
+    if (++reads === 1) throw new Error("Cannot read the result bundle");
+    return summary(startedAt);
+  }, join(root, "DerivedData"), { waitMs: 5_000, pollMs: 1 });
+  assert.equal(verified.path, path);
+});
+
+const FAILED_SUMMARY = `================================================================================
+TEST RESULTS SUMMARY
+================================================================================
+Total Results: 2
+================================================================================
+
+--------------------------------------------------------------------------------
+TEST_RESULT_INDEX: 1/2
+TEST_TARGET: AppTests
+TEST_IDENTIFIER: SettingsTests/testPassing()
+TEST_STATE: Passed
+TEST_ISSUE_COUNT: 0
+
+--------------------------------------------------------------------------------
+TEST_RESULT_INDEX: 2/2
+TEST_TARGET: AppTests
+TEST_IDENTIFIER: SettingsTests/testCreation()
+TEST_STATE: Failed
+TEST_FILE_PATH: App/AppTests/SettingsTests.swift
+TEST_ISSUE_COUNT: 2
+
+TEST_ISSUES:
+    App/AppTests/SettingsTests.swift:241 SettingsTests/testCreation(): XCTAssertEqual failed: ("nil") is not equal to ("Night shift")
+    App/AppTests/SettingsTests.swift:242 SettingsTests/testCreation(): XCTAssertEqual failed: ("nil") is not equal to ("Rota")
+
+`;
+
+test("extracts only tests that did not pass, with their issues, from Xcode's text summary", () => {
+  assert.deepEqual(parseTestSummaryFailures(FAILED_SUMMARY), [{
+    identifier: "AppTests/SettingsTests/testCreation()",
+    state: "Failed",
+    issues: [
+      'App/AppTests/SettingsTests.swift:241 SettingsTests/testCreation(): XCTAssertEqual failed: ("nil") is not equal to ("Night shift")',
+      'App/AppTests/SettingsTests.swift:242 SettingsTests/testCreation(): XCTAssertEqual failed: ("nil") is not equal to ("Rota")',
+    ],
+  }]);
 });
 
 test("verified test wrapper checks selection, coverage, plan, and an actual fresh bundle", async (t) => {
@@ -282,6 +349,60 @@ test("verified test wrapper rejects missing requested tests and wrong-plan resul
   assert.match(result.content[0].text, /Wrong/);
   assert.match(result.content[0].text, /Requested test/);
   assert.equal(ctx.calls.filter((call) => call.name.endsWith("RunSomeTests")).length, 1);
+});
+
+test("a failed run reports which tests failed and why, for the model and for scripts", async (t) => {
+  const root = await temporary(t);
+  const summaryPath = join(root, "summary.txt");
+  await writeFile(summaryPath, FAILED_SUMMARY);
+  const ctx = context("/tmp/App", {
+    RunSomeTests: () => native({ counts: { total: 2, passed: 1, failed: 1, notRun: 0 }, fullSummaryPath: summaryPath,
+      results: [{ targetName: "AppTests", identifier: "SettingsTests/testCreation()", state: "Failed" }] }),
+  });
+  const result = await harness().tools.get("xcode_test").execute("test", {
+    workspaceIdentifier: "workspace", tests: [{ targetName: "AppTests", testIdentifier: "SettingsTests" }],
+  }, undefined, undefined, ctx);
+  assert.equal(result.isError, true);
+  const text = result.content.map((block: any) => block.text).join("\n");
+  assert.match(text, /Failed: AppTests\/SettingsTests\/testCreation\(\)/);
+  assert.match(text, /SettingsTests\.swift:241 .*Night shift/);
+  assert.doesNotMatch(text, /testPassing/);
+  assert.deepEqual(result.structuredContent.failures.map((failure: any) => failure.identifier), ["AppTests/SettingsTests/testCreation()"]);
+});
+
+test("tests and builds wait for a running Xcode build instead of colliding with it", async (t) => {
+  const saved = { ...timing };
+  t.after(() => Object.assign(timing, saved));
+  timing.buildPollMs = 1;
+  for (const toolName of ["xcode_test", "xcode_build"]) {
+    const nativeName = toolName === "xcode_test" ? "RunAllTests" : "BuildProject";
+    let running = 3;
+    const events: string[] = [];
+    const ctx = context("/tmp/App", {
+      GetBuildLog: () => {
+        const isRunning = running-- > 0;
+        events.push(isRunning ? "running" : "idle");
+        // Xcode 27 sometimes reports buildIsRunning false while the result text still says running.
+        return native(isRunning
+          ? { buildIsRunning: running % 2 === 0, buildResult: "The build is still running" }
+          : { buildIsRunning: false, buildResult: "The build succeeded" });
+      },
+      [nativeName]: () => { events.push("started"); return native({ buildResult: "The build succeeded" }); },
+    });
+    await harness(async () => ({ code: 1, stdout: "", stderr: "" })).tools.get(toolName).execute("run", { workspaceIdentifier: "workspace" }, undefined, undefined, ctx);
+    assert.deepEqual(events.slice(0, 5), ["running", "running", "running", "idle", "started"], toolName);
+  }
+});
+
+test("a build that never finishes stops the wait instead of starting another action", async (t) => {
+  const saved = { ...timing };
+  t.after(() => Object.assign(timing, saved));
+  Object.assign(timing, { buildPollMs: 1, buildWaitMs: 20 });
+  const ctx = context("/tmp/App", {
+    GetBuildLog: () => native({ buildIsRunning: true }),
+    RunAllTests: () => { throw new Error("Must not start tests while a build is running"); },
+  });
+  await assert.rejects(harness().tools.get("xcode_test").execute("test", { workspaceIdentifier: "workspace" }, undefined, undefined, ctx), /still running/);
 });
 
 test("verified test wrapper rejects transport-successful runs without result bundles", async () => {

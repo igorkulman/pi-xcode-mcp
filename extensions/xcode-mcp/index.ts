@@ -70,7 +70,30 @@ export type XcodeWorkspace = {
 
 const MCP_SERVER_NAME = "xcode";
 const MCP_TOOL_PREFIX = `mcp__${MCP_SERVER_NAME}__`;
-const MCP_TIMEOUT_SECONDS = 120;
+// Xcode MCP sends no progress notifications during builds, test runs, or preview renders, so a
+// per-request timeout shorter than a cold build cancels legitimate work. Users can still abort.
+const DEFAULT_MCP_TIMEOUT_SECONDS = 1800;
+export function mcpTimeoutSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = Number(env.PI_XCODE_MCP_TIMEOUT_SECONDS);
+  return Number.isInteger(configured) && configured > 0 ? configured : DEFAULT_MCP_TIMEOUT_SECONDS;
+}
+
+/** Polling intervals and limits; mutable so tests can shorten them. */
+export const timing = {
+  buildPollMs: 5_000,
+  buildWaitMs: 30 * 60_000,
+  bundleWaitMs: 30_000,
+  bundlePollMs: 500,
+};
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? new Error("Aborted"));
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolvePromise(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("Aborted")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 const XCODE_MCP_ERROR_DETAIL = "xcodeMcpError";
 const WORKSPACE_IDENTIFIER_ARGUMENT = "workspaceIdentifier";
 
@@ -128,7 +151,7 @@ const RenderPreviewParams = Type.Object({
     description: "Optional preview variant overrides returned by a previous render for the same scheme/destination.",
   })),
   timeout: Type.Optional(Type.Integer({
-    description: "Seconds to wait for preview rendering. Defaults to Xcode MCP's timeout.",
+    description: "Seconds Xcode waits for preview rendering. The Pi-side request limit is the package's MCP timeout (PI_XCODE_MCP_TIMEOUT_SECONDS, default 1800).",
   })),
   workspaceIdentifier: WorkspaceParam,
 });
@@ -738,6 +761,35 @@ async function workflowDrift(ctx: ToolContext, expected: WorkflowContext, result
   return errors;
 }
 
+function buildIsRunning(result: McpCallResult): boolean {
+  const data = resultData(result);
+  if (isObject(data) && data.buildIsRunning === true) return true;
+  return isObject(data) && typeof data.buildResult === "string" && /\bstill running\b/i.test(data.buildResult);
+}
+
+/**
+ * Xcode runs one build action per workspace. Starting a build or test while another build is
+ * running yields an empty or cancelled result, so wait for the running one to finish first.
+ */
+async function waitForIdleBuild(ctx: ToolContext, workspaceIdentifier: string | undefined, onUpdate?: ToolUpdate): Promise<void> {
+  if (!findNativeMcpTool(ctx, "GetBuildLog")) return;
+  const args = workspaceIdentifier ? { workspaceIdentifier } : {};
+  const deadline = Date.now() + timing.buildWaitMs;
+  let announced = false;
+  while (true) {
+    const call = await callNativeMcpTool(ctx, "GetBuildLog", args);
+    if (call.isError || !buildIsRunning(call.protocolResult)) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Another Xcode build is still running after ${Math.round(timing.buildWaitMs / 1000)}s; not starting a new action.`);
+    }
+    if (!announced) {
+      onUpdate?.({ content: [{ type: "text", text: "Waiting for the running Xcode build to finish..." }], details: { waitingForBuild: true } });
+      announced = true;
+    }
+    await sleep(timing.buildPollMs, ctx.signal);
+  }
+}
+
 async function renderPreview(
   params: JsonObject,
   ctx: ToolContext,
@@ -779,6 +831,7 @@ async function buildWithDiagnostics(
   const suppliedArgs = { ...params.arguments, ...(params.workspaceIdentifier ? { workspaceIdentifier: params.workspaceIdentifier } : {}) };
   const buildArgs = await argumentsWithResolvedWorkspace(ctx, "BuildProject", suppliedArgs, onUpdate);
   const context = await prepareWorkflow(ctx, buildArgs.workspaceIdentifier as string | undefined, params.schemeName);
+  await waitForIdleBuild(ctx, context.workspaceIdentifier, onUpdate);
   const buildCall = await callNativeMcpTool(ctx, "BuildProject", buildArgs, onUpdate);
   const drift = await workflowDrift(ctx, context, buildCall.protocolResult);
   const buildFailed = buildCall.isError || resultIndicatesBuildFailure(buildCall.protocolResult) || drift.length > 0;
@@ -844,24 +897,45 @@ export async function verifyXcodeTestBundle(
   schemeName: string | undefined,
   readSummary: (path: string) => Promise<JsonObject>,
   derivedDataRoot = join(homedir(), "Library/Developer/Xcode/DerivedData"),
+  options: { waitMs?: number; pollMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ path: string; summary: JsonObject }> {
   if (!reportedPath.endsWith(".xcresult")) throw new Error("Xcode did not return a .xcresult bundle path.");
   const hasManifest = async (path: string) => {
     try { return (await stat(join(path, "Info.plist"))).isFile(); } catch { return false; }
   };
-  let paths = await hasManifest(reportedPath) ? [reportedPath] : [];
-  if (paths.length === 0) {
+  const finalizedBundles = async (): Promise<string[]> => {
+    if (await hasManifest(reportedPath)) return [reportedPath];
     // Xcode 27 sometimes exports the bundle before Info.plist is finalized. Read the
     // original with the same unique bundle name; never repair the exported copy.
     const entries = await readdir(derivedDataRoot, { withFileTypes: true }).catch(() => []);
     const originals = entries.filter((entry) => entry.isDirectory())
       .map((entry) => join(derivedDataRoot, entry.name, "Logs/Test", basename(reportedPath)));
-    paths = (await Promise.all(originals.map(async (path) => await hasManifest(path) ? path : undefined)))
+    return (await Promise.all(originals.map(async (path) => await hasManifest(path) ? path : undefined)))
       .filter((path): path is string => path !== undefined);
-  }
-  if (paths.length !== 1) throw new Error(`Cannot verify '${reportedPath}': no unique finalized result bundle. Xcode's exported copy may be incomplete.`);
+  };
 
-  const summary = await readSummary(paths[0]);
+  // Xcode finalizes Info.plist a few seconds after reporting the run, so wait for it. An
+  // ambiguous match never resolves by waiting and fails immediately.
+  const deadline = Date.now() + (options.waitMs ?? timing.bundleWaitMs);
+  const pollMs = options.pollMs ?? timing.bundlePollMs;
+  let summary: JsonObject;
+  let path: string;
+  while (true) {
+    const paths = await finalizedBundles();
+    if (paths.length > 1) throw new Error(`Cannot verify '${reportedPath}': no unique finalized result bundle. Xcode's exported copy may be incomplete.`);
+    if (paths.length === 1) {
+      try {
+        summary = await readSummary(paths[0]);
+        path = paths[0];
+        break;
+      } catch (error) {
+        if (Date.now() >= deadline) throw error;
+      }
+    } else if (Date.now() >= deadline) {
+      throw new Error(`Cannot verify '${reportedPath}': no unique finalized result bundle. Xcode's exported copy may be incomplete.`);
+    }
+    await sleep(pollMs, options.signal);
+  }
   const startTime = typeof summary.startTime === "number" ? summary.startTime * 1000 : NaN;
   const finishTime = typeof summary.finishTime === "number" ? summary.finishTime * 1000 : NaN;
   if (!Number.isFinite(startTime) || startTime < startedAt - 2000 || startTime > Date.now() + 2000 ||
@@ -873,7 +947,67 @@ export async function verifyXcodeTestBundle(
       summary.failedTests !== 0 || summary.skippedTests !== 0) {
     throw new Error("The result bundle does not confirm a complete, successful test run.");
   }
-  return { path: paths[0], summary };
+  return { path, summary };
+}
+
+export type TestFailure = { identifier: string; state: string; issues: string[] };
+
+const MAX_REPORTED_FAILURES = 20;
+const MAX_REPORTED_ISSUES = 5;
+
+function isSuccessfulTestState(state: string): boolean {
+  return /^(passed|expected failure)$/i.test(state.trim());
+}
+
+/** Parses Xcode MCP's plain-text test summary (`fullSummaryPath`) into the tests that did not pass. */
+export function parseTestSummaryFailures(text: string): TestFailure[] {
+  const failures: TestFailure[] = [];
+  for (const block of text.split(/^-{20,}\s*$/m)) {
+    const field = (name: string) => block.match(new RegExp(`^${name}:[ \\t]*(.*)$`, "m"))?.[1].trim();
+    const identifier = field("TEST_IDENTIFIER");
+    const state = field("TEST_STATE");
+    if (!identifier || !state || isSuccessfulTestState(state)) continue;
+    const target = field("TEST_TARGET");
+    const issuesSection = block.split(/^TEST_ISSUES:\s*$/m)[1] ?? "";
+    const issues = issuesSection.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    failures.push({ identifier: target ? `${target}/${identifier}` : identifier, state, issues });
+  }
+  return failures;
+}
+
+function failuresFromStructuredResults(data: unknown): TestFailure[] {
+  if (!isObject(data) || !Array.isArray(data.results)) return [];
+  return data.results.filter(isObject)
+    .filter((result) => typeof result.state === "string" && !isSuccessfulTestState(result.state))
+    .map((result) => ({
+      identifier: [result.targetName, result.identifier ?? result.displayName].filter((part) => typeof part === "string").join("/"),
+      state: String(result.state),
+      issues: [result.failureMessage, result.message, ...(Array.isArray(result.issues) ? result.issues : [])]
+        .map((issue) => typeof issue === "string" ? issue : isObject(issue) ? String(issue.message ?? stringify(issue)) : undefined)
+        .filter((issue): issue is string => Boolean(issue)),
+    }));
+}
+
+async function testFailures(data: unknown): Promise<TestFailure[]> {
+  if (isObject(data) && typeof data.fullSummaryPath === "string") {
+    try {
+      return parseTestSummaryFailures(await readFile(data.fullSummaryPath, "utf8"));
+    } catch {
+      // Fall back to the possibly truncated structured results.
+    }
+  }
+  return failuresFromStructuredResults(data);
+}
+
+export function formatTestFailures(failures: TestFailure[]): string {
+  const lines = [`## Tests that did not pass (${failures.length})`];
+  for (const failure of failures.slice(0, MAX_REPORTED_FAILURES)) {
+    lines.push(`- ${failure.state}: ${failure.identifier}`);
+    for (const issue of failure.issues.slice(0, MAX_REPORTED_ISSUES)) lines.push(`    ${issue}`);
+    if (failure.issues.length > MAX_REPORTED_ISSUES) lines.push(`    … ${failure.issues.length - MAX_REPORTED_ISSUES} more issues`);
+  }
+  if (failures.length > MAX_REPORTED_FAILURES) lines.push(`… ${failures.length - MAX_REPORTED_FAILURES} more; see the Xcode summary file.`);
+  return lines.join("\n");
 }
 
 async function runVerifiedTests(
@@ -888,6 +1022,7 @@ async function runVerifiedTests(
     ...(params.tests ? { tests: params.tests } : {}),
   }, onUpdate);
   const context = await prepareWorkflow(ctx, args.workspaceIdentifier as string | undefined, params.schemeName, params.testPlanName);
+  await waitForIdleBuild(ctx, context.workspaceIdentifier, onUpdate);
   const startedAt = Date.now();
   const call = await callNativeMcpTool(ctx, toolName, args, onUpdate);
   const data = resultData(call.protocolResult);
@@ -915,7 +1050,7 @@ async function runVerifiedTests(
         const summary: unknown = JSON.parse(result.stdout);
         if (!isObject(summary)) throw new Error("Invalid xcresulttool summary.");
         return summary;
-      });
+      }, undefined, { signal: ctx.signal });
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
     }
@@ -924,6 +1059,8 @@ async function runVerifiedTests(
   const content: PiContent[] = [{ type: "text", text: failed
     ? `Xcode test run is not verified:\n${errors.join("\n")}`
     : `Verified ${bundle!.summary.totalTestCount} tests for ${context.schemeName ?? "the active scheme"}: passed, no failures or skips.\nResult bundle: ${bundle!.path}` }];
+  const failures = failed ? await testFailures(data) : [];
+  if (failures.length > 0) content.push({ type: "text", text: formatTestFailures(failures) });
   if (isObject(data) && typeof data.fullSummaryPath === "string") content.push({ type: "text", text: `Xcode summary: ${data.fullSummaryPath}` });
   if (failed && findNativeMcpTool(ctx, "GetBuildLog")) {
     const log = await callNativeMcpTool(ctx, "GetBuildLog", context.workspaceIdentifier ? { workspaceIdentifier: context.workspaceIdentifier } : {});
@@ -931,7 +1068,7 @@ async function runVerifiedTests(
   }
   return {
     content,
-    structuredContent: JSON.parse(JSON.stringify({ nativeResult: data, workflowContext: context, verified: !failed, verificationErrors: errors, verifiedBundlePath: bundle?.path })),
+    structuredContent: JSON.parse(JSON.stringify({ nativeResult: data, workflowContext: context, verified: !failed, verificationErrors: errors, failures, verifiedBundlePath: bundle?.path })),
     details: { workflowContext: context, verificationErrors: errors, [XCODE_MCP_ERROR_DETAIL]: failed },
     ...(failed ? { isError: true } : {}),
   };
@@ -946,7 +1083,7 @@ export default function xcodeMcpExtension(pi: ExtensionAPI) {
     command: "xcrun",
     args: ["mcpbridge"],
     exposure: "codemode",
-    timeout: MCP_TIMEOUT_SECONDS,
+    timeout: mcpTimeoutSeconds(),
   });
 
   pi.registerTool({
@@ -989,6 +1126,8 @@ export default function xcodeMcpExtension(pi: ExtensionAPI) {
     promptGuidelines: [
       "Prefer xcode_test for test verification. Pass schemeName and testPlanName when the task requires specific ones.",
       "xcode_test never retries automatically or reports an empty, cancelled, incomplete, stale, or wrong-scheme run as verified.",
+      "From codemode, xcode_test resolves (does not reject) on failure: check result.verified, result.verificationErrors, and result.failures.",
+      "xcode_test and xcode_build wait for a running Xcode build first; do not start BuildProject in the background and then test.",
     ],
     parameters: TestParams,
     outputSchema: Type.Record(Type.String(), Type.Any()),

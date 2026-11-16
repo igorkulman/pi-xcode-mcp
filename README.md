@@ -183,7 +183,13 @@ Use `xcode_test` with optional `schemeName`, `testPlanName`, and `workspaceIdent
 
 The wrapper rejects failed, cancelled, empty, partially unexecuted, skipped, stale, wrong-context, or missing-requested-test runs. It reads the result bundle with `xcrun xcresulttool`; this inspects results and never reruns tests through shell `xcodebuild`. No automatic retry occurs.
 
-Xcode 27 sometimes exports an unfinished `.xcresult` copy without `Info.plist`. When this happens, the wrapper looks for a unique finalized original with the identical bundle name under `~/Library/Developer/Xcode/DerivedData`, then verifies its scheme and execution timestamps. It never repairs the exported copy. If the original cannot be identified or read (including custom DerivedData locations), the run is reported as unverified rather than successful.
+Xcode 27 sometimes reports a run before its `.xcresult` is finalized, or exports an unfinished copy without `Info.plist`. The wrapper waits up to 30 seconds for a finalized bundle: the reported one, or a unique original with the identical bundle name under `~/Library/Developer/Xcode/DerivedData`. It then verifies the scheme and execution timestamps. It never repairs the exported copy. If several originals match, or none is finalized in time (including custom DerivedData locations), the run is reported as unverified rather than successful.
+
+When a run is not verified, the result lists the tests that did not pass with their failure messages, read from Xcode's summary file. Scripts receive them as `failures` in `structuredContent`.
+
+Before building or testing, `xcode_build` and `xcode_test` wait (up to 30 minutes) for a build Xcode is already running, because starting another action during it yields an empty or cancelled result.
+
+From `codemode`, `xcode_test` resolves with its `structuredContent` even when the run fails. Check `verified`, `verificationErrors`, and `failures` rather than relying on a rejected promise.
 
 ### Search Apple documentation
 
@@ -233,7 +239,11 @@ The extension does not enable or start the headless service, grant folder permis
 
 ### Preview rendering times out
 
-Open the file in Xcode and make sure its preview can render there. Large projects may need an initial build before previews become available through MCP. The package configures a 120-second MCP request timeout.
+Open the file in Xcode and make sure its preview can render there. Large projects may need an initial build before previews become available through MCP.
+
+### Requests time out
+
+Xcode MCP sends no progress notifications during builds, test runs, or preview renders, so the package configures a 30-minute MCP request timeout. Override it in seconds with `PI_XCODE_MCP_TIMEOUT_SECONDS`. An `xcode` server entry in `mcp.json` takes precedence over the package registration, including its `timeout`. Press Esc to abort a request sooner.
 
 ### Preview renders but Pi cannot see the screenshot
 
